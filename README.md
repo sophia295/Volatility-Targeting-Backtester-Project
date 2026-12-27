@@ -1,4 +1,4 @@
-# Volatility Targeting on NVIDIA
+# Volatility Targeting for NVIDIA
 
 This project tests a volatility targeting strategy on NVIDIA shares in Python. The strategy holds less NVIDIA when it is volatile and more when it is calm, to keep risk steady. 
 It is compared with buying and holding from 2015 to 2025.
