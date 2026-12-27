@@ -1,0 +1,311 @@
+---
+title: "Volatility Targeting Backtester on NVIDIA Project"
+author: "Sophia Stratis"
+date: "June 2026"
+output:
+  pdf_document:
+    latex_engine: xelatex
+geometry: margin=2.5cm
+---
+
+\newpage
+\tableofcontents
+\newpage
+
+```{r setup, include=FALSE}
+library(reticulate)
+knitr::opts_chunk$set(fig.align = "center", out.width = "80%",
+                      comment = "", results = "hold")
+```
+
+# Overview
+
+This is a Python project that tests a **volatility targeting** strategy on NVIDIA (NVDA) shares.
+
+The idea is to keep risk steady instead of the position steady. When NVIDIA is volatile the strategy will hold less of it, and when calm it will hold more. The rest is kept in cash.
+
+It covers:
+
+- Estimating volatility from past returns
+- Scaling the position each day, with a trading delay and trading costs
+- Comparing the strategy with buying and holding NVIDIA
+- Testing whether a Value at Risk (VaR) estimate held up
+
+From earlier research, Harvey et al. (2018) found that volatility targeting improved the Sharpe ratio for US equities, while Cederburg et al. (2020) found that similar strategies often did worse when tested out of a sample.
+
+The question is whether the strategy **controls risk**, and what that costs in return.
+
+# Method
+
+The return on day $t$ is $r_t = P_t / P_{t-1} - 1$, where $P_t$ is the closing price adjusted for splits and dividends.
+
+**Volatility** is the standard deviation of the last 20 daily returns, scaled to a year of 252 trading days:
+
+$$\hat\sigma_t = \sqrt{252} \times \text{std}(r_{t-19}, \dots, r_t)$$
+
+**Position** of the portfolio held in NVIDIA is
+
+$$w_t = \min\left(\frac{\sigma_{\text{target}}}{\hat\sigma_t},\ 1\right)$$
+
+The cap of 1 means the strategy never borrows. The target is 30% a year.
+
+**Trading delay** - The signal $w_t$ uses the closing price on day $t$, so it cannot be traded at the same price. The strategy trades at the next close, and the new position first earns a return on day $t+2$.
+
+**Costs** - Each trade costs 0.1% of the amount traded. Hence the return is
+
+$$R_t = w_{t-2}\, r_t - 0.001 \times |w_{t-2} - w_{t-3}|$$
+
+\newpage
+
+# Data
+
+The prices are daily closes for NVIDIA from Yahoo Finance, from 2015 to 2025. They are then saved so the results are the same for each report.
+
+```{python}
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.stats import chi2
+
+FILE = "nvda_prices.csv"
+
+if not os.path.exists(FILE):          # only download if the file is missing
+    import yfinance as yf
+    data = yf.download("NVDA", start="2015-01-01", end="2026-01-01",
+                       auto_adjust=True, progress=False)
+    data["Close"].squeeze().rename("Close").to_csv(FILE)
+
+prices = pd.read_csv(FILE, index_col=0, parse_dates=True)["Close"]
+returns = prices.pct_change().dropna()
+
+print(f"First day: {prices.index[0]:%d %B %Y}")
+print(f"Last day:  {prices.index[-1]:%d %B %Y}")
+print(f"Prices:    {len(prices)}")
+```
+
+# Strategy
+
+Turning the method into code.
+
+```{python}
+TARGET, WINDOW, COST, DAYS = 0.30, 20, 0.001, 252
+
+def target_weight(returns, target=TARGET, window=WINDOW):
+    vol = returns.rolling(window).std() * np.sqrt(DAYS)
+    return (target / vol).clip(upper=1)
+
+def backtest(returns, target=TARGET, window=WINDOW, cost=COST):
+    weight = target_weight(returns, target, window).shift(2)   # trading delay
+    trades = weight.diff().abs()
+    result = weight * returns - cost * trades
+    return result.dropna(), weight
+
+strategy, weight = backtest(returns)
+buy_hold = returns.loc[strategy.index]                 # same days for both
+```
+
+\newpage
+
+# Results
+
+The strategy is compared with two alternatives: buying and holding NVIDIA, and keeping a fixed share in NVIDIA. The fixed share is chosen to have the same overall volatility as the strategy to show whether changing the position over time helps, or whether simply holding less would do the same job.
+
+```{python}
+def max_drawdown(r):
+    wealth = np.concatenate([[1], (1 + r).cumprod()])
+    return (wealth / np.maximum.accumulate(wealth) - 1).min()
+
+def summary(r):
+    return {
+        "Annual return": f"{(1 + r).prod() ** (DAYS / len(r)) - 1:.1%}",
+        "Annual volatility": f"{r.std() * np.sqrt(DAYS):.1%}",
+        "Sharpe ratio": f"{r.mean() / r.std() * np.sqrt(DAYS):.2f}",
+        "Maximum drawdown": f"{max_drawdown(r):.1%}",
+        "Worst day": f"{r.min():.1%}",
+        "95% one-day VaR": f"{-r.quantile(0.05):.1%}",
+    }
+
+# A fixed share of NVIDIA with the same overall volatility as the strategy
+share = strategy.std() / buy_hold.std()
+
+print(pd.DataFrame({"Strategy": summary(strategy),
+                    "Buy and hold": summary(buy_hold),
+                    f"Fixed {share:.0%}": summary(share * buy_hold)}))
+print(f"\nAverage position in NVIDIA: {weight.mean():.0%}")
+```
+
+- **Buy and hold made more money** - 72.8% a year against 57.4%, because NVIDIA increased by alot during this period.
+- **The strategy took much less risk** - Its maximum drawdown was 40.6% instead of 66.3%, and its worst day was a loss of 11.0% instead of 18.8%.
+- **Changing the position helped** - At the same volatility, the fixed share returned less (50.0% a year) and had a larger drawdown (51.3%).
+
+```{python, echo=FALSE, results='hide'}
+BLUE, ORANGE = "#2a78d6", "#eb6834"
+
+def tidy(ax):
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(axis="y", alpha=0.25)
+    ax.legend(frameon=False, ncol=3, loc="upper left")
+```
+
+```{python, echo=FALSE, results='hide'}
+fig, ax = plt.subplots(figsize=(7, 3.4))
+ax.plot((1 + buy_hold).cumprod(), color=ORANGE, linewidth=1.5, label="Buy and hold")
+ax.plot((1 + strategy).cumprod(), color=BLUE, linewidth=1.5, label="Strategy")
+ax.set_yscale("log")
+ax.set_yticks([1, 10, 100], ["$1", "$10", "$100"])
+ax.set_ylabel("Value of $1 (log scale)")
+tidy(ax)
+fig.tight_layout()
+plt.show()
+```
+
+## Did it control risk?
+
+The chart shows the volatility each approach had over the last 60 trading days.
+
+```{python, echo=FALSE, results='hide'}
+def rolling_vol(r):
+    return r.rolling(60).std() * np.sqrt(DAYS) * 100
+
+fig, ax = plt.subplots(figsize=(7, 3.4))
+ax.plot(rolling_vol(buy_hold), color=ORANGE, linewidth=1.5, label="Buy and hold")
+ax.plot(rolling_vol(strategy), color=BLUE, linewidth=1.5, label="Strategy")
+ax.axhline(TARGET * 100, color="#555555", linewidth=1, linestyle="--", label="Target")
+ax.set_ylim(0, 115)
+ax.set_ylabel("Volatility (% a year)")
+tidy(ax)
+fig.tight_layout()
+plt.show()
+```
+
+The strategy was steadier. Its 60-day volatility ranged from 22% to 63%, while buy and hold ranged from 24% to 95%.
+
+It did not hit the target exactly as it averaged 34% instead of 30%. The estimate looks backwards, so it misses sudden jumps. The clearest example is November 2016, when NVIDIA rose 30% in one day after its results.
+
+\newpage
+
+## Do the settings matter?
+
+This table repeats the test with other targets and volatility windows to show reliability in the results.
+
+```{python}
+rows = []
+for target in [0.20, 0.30, 0.40]:
+    for window in [10, 20, 60]:
+        r, _ = backtest(returns, target, window)
+        s = summary(r)
+        rows.append([f"{target:.0%}", window, s["Annual return"],
+                     s["Annual volatility"], s["Sharpe ratio"], s["Maximum drawdown"]])
+
+print(pd.DataFrame(rows, columns=["Target", "Window", "Return", "Volatility",
+                                  "Sharpe", "Drawdown"]).to_string(index=False))
+```
+
+The Sharpe ratio is between 1.40 and 1.50 in every case, compared with 1.36 for buy and hold. The main settings (30% and 20 days) gives the highest Sharpe ratio of the nine, showing the strategy is the better choice. The gap is small and comes from only one stock, so it is not proof that the strategy will do better in future.
+
+\newpage
+
+# VaR Backtest
+
+A 95% one-day VaR is a loss that should be exceeded on about 5% of days. Each day's VaR comes from the previous 250 daily returns, so it only uses information available at the time. A day when the loss is bigger than the VaR is called a **breach**.
+
+The **Kupiec test** checks whether the number of breaches is consistent with 5%. With $x$ breaches in $n$ days and $\hat p = x / n$, the test statistic is
+
+$$LR = -2 \ln\left(\frac{(1-0.05)^{n-x}\, 0.05^x}{(1-\hat p)^{n-x}\, \hat p^x}\right) \sim \chi^2_1$$
+
+A p-value below 0.05 suggests that the VaR model is wrong.
+
+```{python}
+def var_backtest(r, level=0.05, window=250):
+    var = -r.rolling(window).quantile(level).shift(1).dropna()
+    breach = r.loc[var.index] < -var
+    return var, breach
+
+def kupiec(breach, level=0.05):
+    n, x = len(breach), breach.sum()
+    p = x / n
+    log_l = lambda q: (n - x) * np.log(1 - q) + x * np.log(q)
+    return chi2.sf(-2 * (log_l(level) - log_l(p)), df=1)
+
+for name, r in [("Strategy", strategy), ("Buy and hold", buy_hold)]:
+    var, breach = var_backtest(r)
+    by_year = breach.groupby(breach.index.year).mean()
+    print(f"{name}: {breach.sum()} breaches in {len(breach)} days "
+          f"({breach.mean():.1%}), Kupiec p-value {kupiec(breach):.2f}")
+    print(f"   Worst year: {by_year.idxmax()}, breached on {by_year.max():.1%} of days")
+```
+
+```{python, echo=FALSE, results='hide'}
+var, breach = var_backtest(strategy)
+r = strategy.loc[var.index] * 100
+
+fig, ax = plt.subplots(figsize=(7, 3.2))
+ax.plot(r, color="#c3c9d1", linewidth=0.6, label="Daily return")
+ax.plot(-var * 100, color=BLUE, linewidth=1.5, label="VaR limit")
+ax.plot(r[breach], "o", color=ORANGE, markersize=3, label="Breach")
+ax.set_ylim(top=35)
+ax.set_ylabel("Strategy daily return (%)")
+tidy(ax)
+fig.tight_layout()
+plt.show()
+```
+
+
+
+- **Strategy:** 5.5% of days were breaches. The p-value of 0.23 gives no reason to reject the VaR model.
+- **Buy and hold:** 6.0% of days were breaches. The p-value of 0.02 suggests the model understated the risk.
+
+One explanation is that steadier volatility makes past returns a better prediction for future returns. However, in 2022 the strategy breached on 8.8% of days. The Kupiec test only counts breaches, so it does not pick this up.
+
+\newpage
+
+# Testing
+
+The tests below stop the report from being generated if any fail.
+
+```{python}
+# 1. No future information: changing the last 100 prices leaves earlier results alone
+changed = prices.copy()
+changed.iloc[-100:] *= np.linspace(1, 3, 100)
+early = strategy.index[strategy.index < prices.index[-100]]
+new_strategy, _ = backtest(changed.pct_change().dropna())
+assert np.allclose(new_strategy.loc[early], strategy.loc[early])
+
+# 2. The position is always between 0 and 1
+assert weight.dropna().between(0, 1).all()
+
+# 3. With a very high target and no costs, the strategy is just buy and hold
+full, _ = backtest(returns, target=100, cost=0)
+assert np.allclose(full, returns.loc[full.index])
+
+# 4. Costs reduce the return by 0.1% of the amount traded
+free, _ = backtest(returns, cost=0)
+traded = weight.diff().abs().loc[strategy.index]
+assert np.allclose(free - strategy, 0.001 * traded)
+
+# 5. Drawdown matches a simple example: up 10%, down 50%, up 20%
+assert np.isclose(max_drawdown(pd.Series([0.10, -0.50, 0.20])), -0.50)
+
+# 6. The Kupiec test accepts exactly 5% breaches and rejects 10%
+assert np.isclose(kupiec(pd.Series([True] * 50 + [False] * 950)), 1)
+assert kupiec(pd.Series([True] * 100 + [False] * 900)) < 0.01
+
+print("All checks passed")
+```
+
+\newpage
+
+# Limitations
+
+- **One stock, chosen with hindsight** - NVIDIA is one of the best performers of this period, so these returns should not be expected from other stocks or in future.
+- **Volatility is estimated from the past** - The strategy reacts after volatility rises, so it cannot avoid a sudden fall such as a bad earnings day.
+- **Simplified costs** - The cost is a fixed 0.1%, and the small trades needed to bring the position back to its target after a price move are not charged.
+- **Cash earns nothing** - This makes the strategy look worse. The Sharpe ratio uses a risk-free rate of zero.
+- **Historical VaR is slow to react** - It gives the last 250 days the same weight, and says nothing about how large a breach could be.
+
+# References
+
+- Cederburg, S., O'Doherty, M. S., Wang, F. and Yan, X. (2020). On the Performance of Volatility-Managed Portfolios. *Journal of Financial Economics*, 138(1), 95--117.
+- Harvey, C. R., Hoyle, E., Korgaonkar, R., Rattray, S., Sargaison, M. and Van Hemert, O. (2018). The Impact of Volatility Targeting. *Journal of Portfolio Management*, 45(1), 14--33.
+- Kupiec, P. H. (1995). Techniques for Verifying the Accuracy of Risk Measurement Models. *Journal of Derivatives*, 3(2), 73--84.
